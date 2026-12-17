@@ -35,7 +35,7 @@
 #   Required parameters:
 #       --instance-namespace $WSA_INSTANCE_NAMESPACE - the namespace where the instance of WebSphere Automation custom resources (CR) (i.e "WebSphereAutomation") are.
 #   Optional parameters:
-#       --websphere-automation-version $WSA_VERSION_NUMBER - the semantic version of WebSphere Automation operator (i.e. "1.13.0") that is targeted for upgrade.
+#       --websphere-automation-version $WSA_VERSION_NUMBER - the semantic version of WebSphere Automation operator (i.e. "1.13.1") that is targeted for upgrade.
 #       --cert-manager-namespace $CERT_MANAGER_NAMESPACE - the namespace where IBM Cert Manager operator is installed. Defaults to ibm-cert-manager.
 #       --licensing-service-namespace $LICENSING_SERVICE_NAMESPACE - the namespace where IBM Licensing operator is installed. Defaults to ibm-licensing.
 #       --cert-manager-catalog-source $CERT_MANAGER_CATALOG_SOURCE - the catalog source name for IBM Cert Manager operator. Defaults to ibm-cert-manager-catalog.
@@ -159,7 +159,43 @@ parse_args() {
     done
 }
 
-check_args() {   
+setup_cpfs_419_catalog_source() {
+    local target_image="icr.io/cpopen/ibm-common-service-catalog:4.19.2"
+
+    local existing_image
+    existing_image=$(oc get catalogsource ibm-cpfs-catalog -n openshift-marketplace -o jsonpath='{.spec.image}' 2>/dev/null)
+
+    if [[ -n "${existing_image}" ]]; then
+        if [[ "${existing_image}" == "${target_image}" ]]; then
+            echo "==> ibm-cpfs-catalog already exists with the correct image (${target_image}). Skipping."
+            return
+        else
+            echo "==> ibm-cpfs-catalog already exists but has image '${existing_image}'. Updating to '${target_image}'..."
+        fi
+    else
+        echo "==> ibm-cpfs-catalog does not exist. Creating..."
+    fi
+
+    oc apply -f - <<EOF
+apiVersion: operators.coreos.com/v1alpha1
+kind: CatalogSource
+metadata:
+  name: ibm-cpfs-catalog
+  namespace: openshift-marketplace
+spec:
+  displayName: ibm-cpfs-catalog
+  publisher: IBM
+  sourceType: grpc
+  image: ${target_image}
+  grpcPodConfig:
+    securityContextConfig: restricted
+EOF
+    check_catalog_source "ibm-cpfs-catalog"
+    echo "ibm-cpfs-catalog CatalogSource is ready!"
+    echo ""
+}
+
+check_args() {
     if [[ -z "${WSA_INSTANCE_NAMESPACE}" ]]; then
         echo "==> Error: Must set the WebSphere Automation instance's namespace. Exiting."
         echo ""
@@ -168,12 +204,12 @@ check_args() {
     fi
 
     if [[ -z "${WSA_VERSION_NUMBER}" ]]; then
-        echo "==> WebSphere Automation version not set. Setting as 1.13.0."
-        WSA_VERSION_NUMBER="1.13.0"
+        echo "==> WebSphere Automation version not set. Setting as 1.13.1."
+        WSA_VERSION_NUMBER="1.13.1"
     else
         IFS='.' read -r -a semVersionArray <<< "${WSA_VERSION_NUMBER}"
         if [[ "${#semVersionArray[@]}" != "3" ]]; then
-            echo "==> Error: You must provide the WebSphere Automation version in semantic version format, such as '1.13.0'."
+            echo "==> Error: You must provide the WebSphere Automation version in semantic version format, such as '1.13.1'."
             echo ""
             echo "${usage}"
             exit 1
@@ -216,17 +252,6 @@ check_args() {
         LICENSING_SERVICE_CATALOG_SOURCE=$default
     fi
 
-    if [[ -z "${COMMON_SERVICES_CATALOG_SOURCE}" ]]; then
-        echo "==> Common Services CatalogSource not set. Setting as ibm-operator-catalog."
-        COMMON_SERVICES_CATALOG_SOURCE="ibm-operator-catalog"
-        check_catalog_source "$COMMON_SERVICES_CATALOG_SOURCE"
-    elif [[ "${COMMON_SERVICES_CATALOG_SOURCE}" != "ibm-operator-catalog" ]]; then
-        # Validate whether or not all the required catalog sources exist
-        check_catalog_source "$COMMON_SERVICES_CATALOG_SOURCE"
-        check_catalog_source "$LICENSING_SERVICE_CATALOG_SOURCE"
-        check_catalog_source "$CERT_MANAGER_CATALOG_SOURCE"
-    fi
-
     if [[ -z "${COMMON_SERVICES_CASE_VERSION}" ]]; then
         # Check operator versions that might require using older Common Services case versions
         if [[ "${WSA_VERSION_NUMBER}" == "1.7.0" ]] || [[ "${WSA_VERSION_NUMBER}" == "1.7.1" ]] || [[ "${WSA_VERSION_NUMBER}" == "1.7.2" ]]; then
@@ -247,11 +272,30 @@ check_args() {
             COMMON_SERVICES_CASE_VERSION=4.15.0
         elif [[ "${WSA_VERSION_NUMBER}" == "1.12.0" ]] || [[ "${WSA_VERSION_NUMBER}" == "1.12.1" ]]; then
             COMMON_SERVICES_CASE_VERSION=4.17.0
+        elif [[ "${WSA_VERSION_NUMBER}" == "1.13.0" ]]; then
+            COMMON_SERVICES_CASE_VERSION=4.18.0
         else
             # Otherwise, use the latest version
-            COMMON_SERVICES_CASE_VERSION=4.18.0
+            COMMON_SERVICES_CASE_VERSION=4.19.2
         fi
         echo "==> Common Services case version is not set. Setting as ${COMMON_SERVICES_CASE_VERSION}."
+    fi
+
+    if [[ -z "${COMMON_SERVICES_CATALOG_SOURCE}" ]]; then
+        if [[ "${COMMON_SERVICES_CASE_VERSION}" == "4.19.2" ]]; then
+            echo "==> Common Services CatalogSource not set and case version is 4.19.2. Creating ibm-cpfs-catalog."
+            setup_cpfs_419_catalog_source
+            COMMON_SERVICES_CATALOG_SOURCE="ibm-cpfs-catalog"
+        else
+            echo "==> Common Services CatalogSource not set. Setting as ibm-operator-catalog."
+            COMMON_SERVICES_CATALOG_SOURCE="ibm-operator-catalog"
+            check_catalog_source "$COMMON_SERVICES_CATALOG_SOURCE"
+        fi
+    elif [[ "${COMMON_SERVICES_CATALOG_SOURCE}" != "ibm-operator-catalog" ]]; then
+        # Validate whether or not all the required catalog sources exist
+        check_catalog_source "$COMMON_SERVICES_CATALOG_SOURCE"
+        check_catalog_source "$LICENSING_SERVICE_CATALOG_SOURCE"
+        check_catalog_source "$CERT_MANAGER_CATALOG_SOURCE"
     fi
 
     echo "***********************************************************************"
@@ -318,6 +362,25 @@ main() {
 
     parse_args "$@"
     check_args
+
+    echo "Installing IBM PostgreSQL operator catalog source..."
+    oc apply -f - <<EOF
+apiVersion: operators.coreos.com/v1alpha1
+kind: CatalogSource
+metadata:
+  name: ibm-pg-operator-catalog
+  namespace: openshift-marketplace
+spec:
+  displayName: ibm-pg-operator-catalog
+  publisher: IBM
+  sourceType: grpc
+  image: icr.io/cpopen/ibm-pg-operator-catalog:v28.3.2
+  grpcPodConfig:
+    securityContextConfig: restricted
+EOF
+    check_catalog_source "ibm-pg-operator-catalog"
+    echo "IBM PostgreSQL operator catalog source is ready!"
+    echo ""
 
     wget https://github.com/IBM/cloud-pak/raw/master/repo/case/ibm-cp-common-services/${COMMON_SERVICES_CASE_VERSION}/ibm-cp-common-services-${COMMON_SERVICES_CASE_VERSION}.tgz
     tar -xvzf ibm-cp-common-services-$COMMON_SERVICES_CASE_VERSION.tgz
